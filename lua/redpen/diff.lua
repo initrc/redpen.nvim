@@ -20,6 +20,16 @@ local DIFF_MODE = {
   HEAD_COMMIT = 'head_commit',
 }
 
+local LOADING_LINE = '  Loading…'
+
+-- Difftastic can take minutes on some files, such as generated code embedded
+-- in one huge string. Past this limit, that file gets a line-oriented diff.
+local DIFFTASTIC_FILE_TIMEOUT_MS = 5000
+-- Every file exceeds a zero-byte limit, which makes Difftastic fall back to its
+-- fast line-oriented diff.
+local LINE_ORIENTED_BYTE_LIMIT = '0'
+local MAX_CONCURRENT_DIFFTASTIC_FILES = vim.uv.available_parallelism()
+
 ---@param diff_mode DiffMode
 local function difft_title(diff_mode)
   if diff_mode == DIFF_MODE.HEAD_COMMIT then return 'Difftastic: HEAD' end
@@ -39,6 +49,7 @@ local state = {
   -- Summary and Difftastic sections from matching each other, and `section_id`
   -- keeps repeated Difftastic parts of one file separate.
   row_targets = {},
+  -- A set of processes that have not exited yet.
   running_jobs = {},
 }
 
@@ -290,6 +301,9 @@ local function parse_diff_summary(raw_output, untracked_output, diff_mode)
   -- filenames can be mapped back to their source files without ambiguity.
   local entries = vim.split(raw_output, '\0', { plain = true, trimempty = false })
   local summary_lines, row_targets, highlight_ranges = { 'Summary' }, {}, {}
+  -- Each entry lists one path, or the old and new paths of a rename, so Git can
+  -- still pair a renamed file when it is diffed on its own.
+  local changed_file_paths = {}
   local entry_index = 1
   if diff_mode == DIFF_MODE.HEAD_COMMIT then
     local commit_hash, commit_subject = entries[1] or '', entries[2] or ''
@@ -304,12 +318,15 @@ local function parse_diff_summary(raw_output, untracked_output, diff_mode)
     local added, deleted, current_path = entry:match '^([^\t]+)\t([^\t]+)\t(.*)$'
     if added then
       local displayed_path = current_path
+      local paths = { current_path }
       if current_path == '' then
         local original_path = entries[entry_index + 1] or '?'
         current_path = entries[entry_index + 2] or '?'
         displayed_path = original_path .. ' → ' .. current_path
+        paths = { original_path, current_path }
         entry_index = entry_index + 2
       end
+      table.insert(changed_file_paths, paths)
 
       displayed_path = displayed_path:gsub('\n', '\\n')
       local summary_row = #summary_lines + 1
@@ -367,7 +384,7 @@ local function parse_diff_summary(raw_output, untracked_output, diff_mode)
     end
     table.insert(summary_lines, '  ' .. table.concat(totals, ', '))
   end
-  return summary_lines, row_targets, highlight_ranges
+  return summary_lines, row_targets, highlight_ranges, changed_file_paths
 end
 
 local function add_diff_highlight(diff_row, highlight_range)
@@ -383,31 +400,30 @@ local function add_diff_highlight(diff_row, highlight_range)
   })
 end
 
+-- Return the Summary section and the paths of each changed file in it.
 ---@param diff_mode DiffMode
-local function render_diff(summary_result, untracked_result, difft_result, run_id, output_width, diff_mode)
-  local diff_buffer, diff_window = state.diff_buf, state.diff_win
-  if
-    run_id ~= state.run_id
-    or not diff_buffer
-    or not vim.api.nvim_buf_is_valid(diff_buffer)
-    or not diff_window
-    or not vim.api.nvim_win_is_valid(diff_window)
-  then
-    return
-  end
-  state.running_jobs = {}
-
-  local summary_lines, summary_row_targets, summary_highlight_ranges
+local function build_summary(summary_result, untracked_result, diff_mode)
   if summary_result.code == 0 and untracked_result.code == 0 then
-    summary_lines, summary_row_targets, summary_highlight_ranges =
+    local lines, row_targets, highlight_ranges, changed_file_paths =
       parse_diff_summary(summary_result.stdout or '', untracked_result.stdout or '', diff_mode)
-  else
-    local failed_result = summary_result.code ~= 0 and summary_result or untracked_result
-    summary_lines = { 'Summary', '  ' .. vim.trim(failed_result.stderr or 'Failed to load summary') }
-    summary_row_targets, summary_highlight_ranges = {}, {}
+    return { lines = lines, row_targets = row_targets, highlight_ranges = highlight_ranges }, changed_file_paths
   end
 
-  local diff_lines = vim.list_extend({}, summary_lines)
+  local failed_result = summary_result.code ~= 0 and summary_result or untracked_result
+  return {
+    lines = { 'Summary', '  ' .. vim.trim(failed_result.stderr or 'Failed to load summary') },
+    row_targets = {},
+    highlight_ranges = {},
+  }, {}
+end
+
+-- `difft_result` is nil while Difftastic is still running.
+---@param diff_mode DiffMode
+local function render_diff(summary, difft_result, output_width, diff_mode)
+  local diff_buffer = state.diff_buf
+  if not diff_buffer or not vim.api.nvim_buf_is_valid(diff_buffer) then return end
+
+  local diff_lines = vim.list_extend({}, summary.lines)
   table.insert(diff_lines, '')
   local difft_title_row = #diff_lines + 1
   table.insert(diff_lines, difft_title(diff_mode))
@@ -415,7 +431,9 @@ local function render_diff(summary_result, untracked_result, difft_result, run_i
   local difft_row_offset = #diff_lines
 
   local difft_lines, difft_highlight_ranges, difft_row_targets, difft_header_rows = {}, {}, {}, {}
-  if difft_result.code == 0 and difft_result.stdout ~= '' then
+  if not difft_result then
+    table.insert(diff_lines, LOADING_LINE)
+  elseif difft_result.code == 0 and difft_result.stdout ~= '' then
     difft_lines, difft_highlight_ranges, difft_row_targets, difft_header_rows =
       parse_difft_output(difft_result.stdout, output_width)
     vim.list_extend(diff_lines, difft_lines)
@@ -426,7 +444,7 @@ local function render_diff(summary_result, untracked_result, difft_result, run_i
   end
 
   state.row_targets = {}
-  for summary_row, row_target in pairs(summary_row_targets) do
+  for summary_row, row_target in pairs(summary.row_targets) do
     state.row_targets[summary_row] = row_target
   end
   for difft_row, row_target in pairs(difft_row_targets) do
@@ -446,7 +464,7 @@ local function render_diff(summary_result, untracked_result, difft_result, run_i
   -- Summary highlights are keyed by diff row and start at row 2, so the table
   -- is sparse and needs `pairs`. The remaining tables are dense lists, so they
   -- use `ipairs` to visit numeric entries in order.
-  for summary_row, row_highlights in pairs(summary_highlight_ranges) do
+  for summary_row, row_highlights in pairs(summary.highlight_ranges) do
     for _, highlight_range in ipairs(row_highlights) do
       add_diff_highlight(summary_row, highlight_range)
     end
@@ -463,8 +481,6 @@ local function render_diff(summary_result, untracked_result, difft_result, run_i
       group = HIGHLIGHT_GROUPS.title,
     })
   end
-  -- Cursor positions use a one-based row but a zero-based byte column.
-  vim.api.nvim_win_set_cursor(diff_window, { 1, 0 })
 end
 
 -- Resolve a header or wrapped row to the nearest real line in the same file.
@@ -550,10 +566,16 @@ function M.jump_to_source()
   vim.cmd.normal { 'zz', bang = true }
 end
 
+-- Git runs difft as its own child process, so signal the whole process group
+-- that `detach` created; signalling only Git would leave difft running.
+local function stop_job(job)
+  -- Signal 15 requests a graceful stop.
+  vim.uv.kill(-job.pid, 15)
+end
+
 local function stop_running_jobs()
-  for _, job in ipairs(state.running_jobs) do
-    -- Signal 15 requests a graceful stop; `pcall` ignores an already-exited job.
-    pcall(job.kill, job, 15)
+  for job in pairs(state.running_jobs) do
+    stop_job(job)
   end
 end
 
@@ -597,25 +619,119 @@ function M.close()
   if diff_buf and vim.api.nvim_buf_is_valid(diff_buf) then vim.api.nvim_buf_delete(diff_buf, { force = true }) end
 end
 
-local function run_async(command, command_options, run_id, on_exit)
-  -- `text = true` returns stdout/stderr strings. Command options override defaults.
-  local process_options = vim.tbl_extend('force', { cwd = state.repo_root, text = true }, command_options or {})
-  -- The callback makes `vim.system` asynchronous; the run ID rejects stale output.
-  local job = vim.system(command, process_options, function(result)
-    if run_id == state.run_id then on_exit(result) end
+-- Run `command` without blocking. With `timeout_ms`, a command still running
+-- after that long is stopped and its result has `timed_out = true`.
+local function run_async(command, command_options, run_id, on_exit, timeout_ms)
+  -- `text = true` returns stdout/stderr strings. `detach = true` makes the
+  -- command a process group leader for `stop_job`. Command options override defaults.
+  local process_options =
+    vim.tbl_extend('force', { cwd = state.repo_root, text = true, detach = true }, command_options or {})
+  local job, timeout_timer, timed_out
+  -- The callback makes `vim.system` asynchronous.
+  job = vim.system(command, process_options, function(result)
+    if timeout_timer then timeout_timer:close() end
+    state.running_jobs[job] = nil
+    result.timed_out = timed_out
+    -- Process exit handlers are libuv callbacks; schedule buffer changes onto
+    -- Neovim's main loop. The run ID rejects output from a closed diff.
+    vim.schedule(function()
+      if run_id == state.run_id then on_exit(result) end
+    end)
   end)
-  table.insert(state.running_jobs, job)
+  state.running_jobs[job] = true
+
+  if timeout_ms then
+    timeout_timer = assert(vim.uv.new_timer())
+    timeout_timer:start(timeout_ms, 0, function()
+      timed_out = true
+      stop_job(job)
+    end)
+  end
 end
 
+-- Diff one changed file with Difftastic. A file that exceeds the time limit
+-- is diffed again line by line, which keeps the rest of the diff syntax-aware.
+---@param paths string[]
+---@param diff_mode DiffMode
+local function run_file_difftastic(paths, run_id, output_width, diff_mode, on_exit)
+  -- Literal pathspecs keep a filename such as `*.lua` from matching other files.
+  local command = { 'git', '--literal-pathspecs', '-c', 'diff.external=difft', 'diff', 'HEAD', '--' }
+  if diff_mode == DIFF_MODE.HEAD_COMMIT then
+    command = {
+      'git',
+      '--literal-pathspecs',
+      '-c',
+      'diff.external=difft',
+      'show',
+      '--ext-diff',
+      '--format=',
+      'HEAD',
+      '--',
+    }
+  end
+  vim.list_extend(command, paths)
+  -- Always emit colors for translation into Neovim highlights. A fixed
+  -- side-by-side layout lets the parser locate the new-file line numbers.
+  local env = {
+    DFT_COLOR = 'always',
+    DFT_DISPLAY = 'side-by-side-show-both',
+    DFT_WIDTH = tostring(output_width),
+  }
+
+  run_async(command, { env = env }, run_id, function(result)
+    if not result.timed_out then return on_exit(result) end
+    env.DFT_BYTE_LIMIT = LINE_ORIENTED_BYTE_LIMIT
+    run_async(command, { env = env }, run_id, on_exit)
+  end, DIFFTASTIC_FILE_TIMEOUT_MS)
+end
+
+-- Diff each changed file separately, a few at a time, so one slow file cannot
+-- hold back the others. The combined output keeps the Summary's file order.
+---@param changed_file_paths string[][]
+---@param diff_mode DiffMode
+local function load_difftastic(changed_file_paths, run_id, output_width, diff_mode, on_loaded)
+  if #changed_file_paths == 0 then return on_loaded { code = 0, stdout = '', stderr = '' } end
+
+  local file_outputs, failed_result = {}, nil
+  local next_file_index, finished_file_count = 1, 0
+  local function run_next_file()
+    local file_index = next_file_index
+    next_file_index = next_file_index + 1
+    run_file_difftastic(changed_file_paths[file_index], run_id, output_width, diff_mode, function(result)
+      if result.code == 0 then
+        file_outputs[file_index] = result.stdout
+      else
+        failed_result = failed_result or result
+      end
+      finished_file_count = finished_file_count + 1
+      if finished_file_count == #changed_file_paths then
+        on_loaded(failed_result or { code = 0, stdout = table.concat(file_outputs), stderr = '' })
+      elseif next_file_index <= #changed_file_paths then
+        run_next_file()
+      end
+    end)
+  end
+
+  for _ = 1, math.min(MAX_CONCURRENT_DIFFTASTIC_FILES, #changed_file_paths) do
+    run_next_file()
+  end
+end
+
+-- Show the Summary as soon as Git returns it, then add Difftastic's slower output.
 ---@param diff_mode DiffMode
 local function load_diff(run_id, output_width, diff_mode)
-  local summary_result, untracked_result, difft_result
-  local function render_when_ready()
-    if not summary_result or not untracked_result or not difft_result then return end
-    -- The process exit handlers are libuv callbacks; schedule buffer changes
-    -- onto Neovim's main loop after all commands have completed.
-    vim.schedule(
-      function() render_diff(summary_result, untracked_result, difft_result, run_id, output_width, diff_mode) end
+  local summary_result, untracked_result
+  local function load_when_summary_ready()
+    if not summary_result or not untracked_result then return end
+    -- A repository without HEAD fails the Summary command and has no files to diff.
+    local summary, changed_file_paths = build_summary(summary_result, untracked_result, diff_mode)
+    render_diff(summary, nil, output_width, diff_mode)
+    load_difftastic(
+      changed_file_paths,
+      run_id,
+      output_width,
+      diff_mode,
+      function(difft_result) render_diff(summary, difft_result, output_width, diff_mode) end
     )
   end
 
@@ -625,48 +741,17 @@ local function load_diff(run_id, output_width, diff_mode)
   end
   run_async(summary_command, nil, run_id, function(result)
     summary_result = result
-    render_when_ready()
+    load_when_summary_ready()
   end)
 
   if diff_mode == DIFF_MODE.WORKING_TREE then
     run_async({ 'git', 'ls-files', '--others', '--exclude-standard', '-z' }, nil, run_id, function(result)
       untracked_result = result
-      render_when_ready()
+      load_when_summary_ready()
     end)
   else
     untracked_result = { code = 0, stdout = '', stderr = '' }
   end
-
-  -- A repository without HEAD has no commit to compare or show.
-  run_async({ 'git', 'rev-parse', '--verify', '--quiet', 'HEAD' }, nil, run_id, function(commit_result)
-    if commit_result.code ~= 0 then
-      difft_result = { code = 0, stdout = '', stderr = '' }
-      render_when_ready()
-      return
-    end
-
-    local command = { 'git', '-c', 'diff.external=difft', 'diff', 'HEAD', '--' }
-    if diff_mode == DIFF_MODE.HEAD_COMMIT then
-      command = { 'git', '-c', 'diff.external=difft', 'show', '--ext-diff', '--format=', 'HEAD', '--' }
-    end
-    run_async(
-      command,
-      {
-        -- Always emit colors for translation into Neovim highlights. A fixed
-        -- side-by-side layout lets the parser locate the new-file line numbers.
-        env = {
-          DFT_COLOR = 'always',
-          DFT_DISPLAY = 'side-by-side-show-both',
-          DFT_WIDTH = tostring(output_width),
-        },
-      },
-      run_id,
-      function(result)
-        difft_result = result
-        render_when_ready()
-      end
-    )
-  end)
 end
 
 -- Only replace a startup `[No Name]` buffer, never a buffer containing user work.
@@ -702,7 +787,10 @@ end
 local function show_loading_diff(diff_mode)
   state.diff_mode = diff_mode
   apply_diff_window_options()
-  reset_diff_buffer_lines { 'Summary', '  Loading…', '', difft_title(diff_mode), '  Loading…' }
+  reset_diff_buffer_lines { 'Summary', LOADING_LINE, '', difft_title(diff_mode), LOADING_LINE }
+  -- Start at the top. Later renders keep the cursor wherever the user moves it
+  -- while Difftastic loads. Rows are one-based; byte columns are zero-based.
+  vim.api.nvim_win_set_cursor(state.diff_win, { 1, 0 })
   -- Keep enough width for two readable sides even when the current window is narrow.
   local output_width = math.max(80, vim.api.nvim_win_get_width(state.diff_win))
   load_diff(state.run_id, output_width, diff_mode)

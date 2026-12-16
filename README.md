@@ -101,6 +101,11 @@ side-by-side Difftastic comparison. The HEAD summary also includes the commit's
 abbreviated hash and subject. The working-tree summary also lists untracked
 files.
 
+The summary appears as soon as Git returns it, while Difftastic diffs each file
+separately. If Difftastic takes longer than 5 seconds on a file (for example,
+generated code embedded in one huge string), Redpen shows that file as a
+line-oriented diff instead; its header reads `Text (… exceeded DFT_BYTE_LIMIT)`.
+
 Move to a summary file, file header, or diff row and press `<CR>` to open the
 file. To return to the diff, press `<leader>rd`/`<leader>rD` again or use
 Neovim's normal jump history (for example, `<C-o>`). Press `q` to delete the

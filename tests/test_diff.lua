@@ -44,10 +44,11 @@ local function after()
   end
 end
 
-local function wait_for_diff()
-  assert(vim.wait(5000, function()
+-- The Summary loads before Difftastic, so wait until neither section is loading.
+local function wait_for_diff(timeout_ms)
+  assert(vim.wait(timeout_ms or 5000, function()
     return vim.bo.filetype == 'redpen-diff'
-      and vim.api.nvim_buf_get_lines(0, 1, 2, false)[1] ~= '  Loading…'
+      and not vim.tbl_contains(vim.api.nvim_buf_get_lines(0, 0, -1, false), '  Loading…')
   end), 'Timed out waiting for the diff')
   return vim.api.nvim_buf_get_lines(0, 0, -1, false)
 end
@@ -246,6 +247,42 @@ local function test_open_reloads_diff_when_source_changes()
   assert(updated_range.start_line == 5, ('Reloaded change used line %d instead of 5'):format(updated_range.start_line))
 end
 
+local function test_slow_difftastic_file_falls_back_to_line_oriented_diff()
+  write_file('tracked.txt', { 'first', 'second', 'third' })
+  -- This fake difft hangs on a syntax-aware diff and records its PID. It
+  -- answers immediately once Redpen retries with Difftastic's byte limit.
+  local fake_bin = test_repo .. '/.fake-bin'
+  local slow_difft_pid_path = test_repo .. '/slow-difft.pid'
+  vim.fn.mkdir(fake_bin, 'p')
+  vim.fn.writefile({
+    '#!/bin/sh',
+    'if [ -z "${DFT_BYTE_LIMIT:-}" ]; then',
+    "  echo $$ > '" .. slow_difft_pid_path .. "'",
+    '  exec sleep 60',
+    'fi',
+    'printf "%s --- line-oriented\\n" "$1"',
+  }, fake_bin .. '/difft')
+  vim.fn.setfperm(fake_bin .. '/difft', 'rwxr-xr-x')
+  local original_path = vim.env.PATH
+  vim.env.PATH = fake_bin .. ':' .. original_path
+
+  require('redpen').open_diff()
+
+  assert(vim.wait(2000, function()
+    local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+    return vim.tbl_contains(lines, '  +1 -0 tracked.txt') and lines[#lines] == '  Loading…'
+  end), 'The Summary waited for Difftastic')
+  local lines = wait_for_diff(10000)
+  vim.env.PATH = original_path
+  find_row(lines, 'tracked.txt --- line-oriented')
+
+  local slow_difft_pid = assert(tonumber(vim.fn.readfile(slow_difft_pid_path)[1]))
+  assert(
+    vim.wait(2000, function() return not vim.uv.kill(slow_difft_pid, 0) end),
+    'The timed-out difft process kept running'
+  )
+end
+
 local function run()
   local tests = {
     { 'untracked summary', test_untracked_files_appear_in_summary },
@@ -255,6 +292,7 @@ local function run()
     { 'diff reload on source changes', test_open_reloads_diff_when_source_changes },
     { 'source range and jump', test_source_range_and_jump_use_summary_targets },
     { 'wide multipart source lines', test_multipart_diff_rows_keep_their_source_lines_at_wide_widths },
+    { 'slow Difftastic file fallback', test_slow_difftastic_file_falls_back_to_line_oriented_diff },
   }
 
   for _, test in ipairs(tests) do
